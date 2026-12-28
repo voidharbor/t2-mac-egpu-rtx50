@@ -1,0 +1,9 @@
+[Unit]
+Description=Deep Thought: attach the graphics card shortly after startup
+
+[Timer]
+OnBootSec=30s
+Unit=deepthought-attach.service
+
+[Install]
+WantedBy=timers.target

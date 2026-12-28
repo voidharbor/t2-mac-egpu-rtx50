@@ -1,0 +1,15 @@
+[Unit]
+Description=Deep Thought: attach the RTX 5070 Ti (link pin, NVIDIA driver, card firmware)
+Documentation=file:/opt/deepthought/README.md
+After=bolt.service systemd-udev-settle.service
+ConditionPathExists=/etc/deepthought/armed
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/opt/deepthought/bin/deepthought-attach boot
+TimeoutStartSec=900
+# the process that keeps /dev/nvidia0 open lives in this unit. Stopping the unit (or shutting down) ends it,
+# which shuts the card's firmware down cleanly.
+KillMode=control-group
+TimeoutStopSec=30

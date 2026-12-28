@@ -1,0 +1,78 @@
+#!/bin/bash
+# Deep Thought: bring the RTX 5070 Ti up (link pin, NVIDIA driver, card firmware, device files, model server).
+#
+#   sudo deepthought-attach boot      what the startup timer runs. Does nothing unless armed.
+#   sudo deepthought-attach run       the same by hand (after plugging the adapter in late, or after a fault)
+#   sudo deepthought-attach arm       allow the automatic attach at startup
+#   sudo deepthought-attach disarm    forbid it
+#        deepthought-attach status    where things stand
+#
+# Safety: the armed flag is REMOVED just before the first step that touches the card and written back only
+# after everything passed. If an attach ever freezes the machine, the next startup does nothing by itself.
+set -u; export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
+B=/opt/deepthought/bin; ARM=/etc/deepthought/armed; RUN=/run/deepthought; READY=$RUN/gpu-ready
+GPU=/sys/bus/pci/devices/0000:0c:00.0
+PIN=2; [ -r /etc/deepthought/attach.conf ] && . /etc/deepthought/attach.conf
+MODE=${1:-status}
+L=/var/log/deepthought/attach-$(date +%m%d-%H%M%S).log
+say() { printf '[%(%T)T] %s\n' -1 "$*"; [ "$MODE" = status ] || printf '[%(%T)T] %s\n' -1 "$*" >> "$L" 2>/dev/null; }
+holder_ok() { local p; p=$(cat $RUN/t2-holder.pid 2>/dev/null) && [ -n "$p" ] && [ "$(readlink /proc/$p/fd/9 2>/dev/null)" = /dev/nvidia0 ]; }
+attached() { [ "$(basename "$(readlink $GPU/driver 2>/dev/null)" 2>/dev/null)" = nvidia ] && holder_ok && [ -c /dev/nvidia-uvm ]; }
+case "$MODE" in
+  status)
+    echo "armed for startup: $([ -e $ARM ] && echo yes || echo NO)"
+    echo "card on the bus:   $([ -e $GPU ] && echo yes || echo no)   driver: $(basename "$(readlink $GPU/driver 2>/dev/null)" 2>/dev/null || true)"
+    echo "card attached:     $([ "$(id -u)" = 0 ] && { attached && echo yes || echo no; } || echo "run with sudo to check")   ready flag: $([ -e $READY ] && echo yes || echo no)"
+    echo "model server:      $(systemctl is-active deepthought-ollama.service 2>/dev/null)"
+    echo "last attach log:   $(ls -t /var/log/deepthought/attach-*.log 2>/dev/null | head -1)"; exit 0 ;;
+  arm)    [ "$(id -u)" = 0 ] || { echo "run with sudo"; exit 1; }; mkdir -p /etc/deepthought && date > $ARM && sync && echo "armed"; exit 0 ;;
+  disarm) [ "$(id -u)" = 0 ] || { echo "run with sudo"; exit 1; }; rm -f $ARM; sync; echo "disarmed"; exit 0 ;;
+  boot|run) ;;
+  *) sed -n '2,9p' "$0"; exit 2 ;;
+esac
+[ "$(id -u)" = 0 ] || { echo "run with sudo"; exit 1; }
+mkdir -p /var/log/deepthought $RUN; : >> "$L" || { echo "cannot write $L"; exit 1; }
+exec 7> $RUN/attach.lock; flock -n 7 || { say "another attach is running"; exit 1; }
+say "===== deepthought-attach $MODE, $(date), kernel $(uname -r), pin $PIN ====="
+WAS_ARMED=no; [ -e $ARM ] && WAS_ARMED=yes
+if [ "$MODE" = boot ] && [ $WAS_ARMED = no ]; then say "not armed: doing nothing. Arm with: sudo deepthought-attach arm"; exit 0; fi
+if attached; then say "the card is already attached"; [ -e $READY ] || date > $READY; systemctl start --no-block deepthought-ollama.service 2>/dev/null; exit 0; fi
+if grep -qE '^nvidia' /proc/modules; then say "STOP: NVIDIA modules are loaded but the card is not fully attached. Needs a person. Not touching it."; exit 1; fi
+
+say "waiting for the adapter and the card (up to 90 s)"
+for i in $(seq 1 90); do [ -e $GPU ] && [ "$(cat /sys/bus/thunderbolt/devices/0-1/authorized 2>/dev/null)" = 1 ] && break; sleep 1; done
+[ -e $GPU ] || { say "no card on the bus (adapter unplugged or dock off). Nothing to do. Still armed: $WAS_ARMED"; exit 0; }
+[ "$(cat $GPU/vendor) $(cat $GPU/device)" = "0x10de 0x2c05" ] || { say "STOP: the device at 0c:00.0 is not the RTX 5070 Ti"; exit 1; }
+sleep 5   # let udev and the sound server finish with the card's audio function
+
+# which layout? adapter attached at startup: the firmware assigned BAR1 (cold). plugged in later: BAR1 unassigned (hot)
+read -r S1 E1 F1 < <(sed -n 2p $GPU/resource)
+if [ $(( S1 )) -eq 0 ]; then LAYOUT=hot; else LAYOUT=cold; fi
+[ "$LAYOUT" = cold ] && [ "$(setpci -s 0000:0c:00.0 13c.l)" = 00000621 ] && LAYOUT=hot-done     # BAR surgery already done in this boot
+say "layout: $LAYOUT (BAR1 $S1-$E1, Resizable BAR $(setpci -s 0000:0c:00.0 13c.l))"
+
+# background jobs that poke at hardware or packages must not start in the middle
+systemctl mask --runtime --now fwupd.service fwupd-refresh.timer fwupd-refresh.service apt-daily.timer apt-daily-upgrade.timer >/dev/null 2>&1
+unmask() { systemctl unmask --runtime fwupd.service fwupd-refresh.timer fwupd-refresh.service apt-daily.timer apt-daily-upgrade.timer >/dev/null 2>&1; systemctl start fwupd-refresh.timer apt-daily.timer apt-daily-upgrade.timer >/dev/null 2>&1; }
+fail() { say "STOP: $*"; say "The automatic attach stays DISARMED until a person has looked: $L"; unmask; exit 1; }
+
+say "disarming before the first step that touches the card"
+rm -f $ARM; sync
+echo "deepthought-attach is working on the card since $(date). While this file exists, change nothing on this machine." > $RUN/gpu-test-window
+case "$LAYOUT" in
+  cold)     say "--- cold-prep"; PIN=$PIN bash $B/cold-prep.sh apply >> "$L" 2>&1 || fail "cold-prep did not pass"; COLD=1 ;;
+  hot)      say "--- BAR surgery (T1)"; PIN=$PIN bash $B/t1v4-pin-and-bar-fix.sh apply narrow >> "$L" 2>&1 || fail "T1 did not pass"; COLD=0 ;;
+  hot-done) COLD=0 ;;
+esac
+say "--- driver attach (T2: check, probe, open, uvm), quiet logging"
+QUIET=1 PIN=$PIN COLD=$COLD bash $B/t2v4-driver-attach.sh all remote-ok >> "$L" 2>&1 || fail "the driver attach did not pass"
+attached || fail "the scripts passed but the card does not look attached"
+chmod 666 /dev/nvidiactl /dev/nvidia0 /dev/nvidia-uvm /dev/nvidia-uvm-tools || fail "cannot open up the device files"
+echo "GPU ready since $(date). Read-only queries only: Ollama API, nvidia-smi --query-gpu at 5 s or slower. Never: nvidia-smi -pm/-pl/-lgc/--gpu-reset, rmmod, unbind, PCI rescan, replugging the adapter, killing the holder of /dev/nvidia0." > $READY
+[ $WAS_ARMED = yes ] && { mkdir -p /etc/deepthought; date > $ARM; sync; say "re-armed for the next startup"; }
+rm -f $RUN/gpu-test-window
+unmask
+# --no-block: the server unit is ordered after this one, so waiting for it here would wait for ourselves
+systemctl start --no-block deepthought-ollama.service && say "model server start requested" || say "WARNING: could not request the model server start"
+say "===== ATTACHED: $(nvidia-smi --query-gpu=name,memory.total,temperature.gpu --format=csv,noheader 2>&1 | head -1) ====="
+exit 0

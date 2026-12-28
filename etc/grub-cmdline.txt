@@ -1,0 +1,2 @@
+GRUB_CMDLINE_LINUX_DEFAULT="quiet splash intel_iommu=on iommu=pt pm_async=off thunderbolt.clx=0 pcie_port_pm=off"
+GRUB_CMDLINE_LINUX=""
